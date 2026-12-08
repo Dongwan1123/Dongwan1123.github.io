@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="format-detection" content="telephone=no">
+<meta name="theme-color" content="#17181c">
+<link rel="icon" href="data:,">
+<title>문서 보기</title>
+
+<style>
+  :root { --bg: #25262b; --bar: rgba(23, 24, 28, .94); --fg: #f1f2f4; --muted: #a3a7b0; --accent: #7c6cf5; --barh: 48px; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); }
+  body {
+    min-height: 100vh;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  #bar {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 10;
+    height: var(--barh);
+    padding: 0 max(12px, env(safe-area-inset-right)) 0 max(14px, env(safe-area-inset-left));
+    display: flex; align-items: center; gap: 10px;
+    background: var(--bar); border-bottom: 1px solid rgba(255, 255, 255, .08);
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  }
+  #title { flex: 1; min-width: 0; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #tools { display: none; align-items: center; gap: 4px; flex: none; }
+  #tools.on { display: flex; }
+  #tools button {
+    width: 34px; height: 34px; padding: 0; border: 0; border-radius: 8px;
+    background: transparent; color: var(--fg); font-size: 20px; line-height: 1; cursor: pointer;
+    -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+  }
+  #tools button:hover { background: rgba(255, 255, 255, .1); }
+  #tools button:disabled { opacity: .35; cursor: default; background: transparent; }
+  #zoomLabel { min-width: 44px; text-align: center; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #pageInfo { margin-left: 8px; padding-left: 12px; border-left: 1px solid rgba(255, 255, 255, .14); font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #progress { position: fixed; top: var(--barh); left: 0; right: 0; height: 3px; z-index: 11; pointer-events: none; opacity: 0; transition: opacity .3s; }
+  #progress.on { opacity: 1; }
+  #progress i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+  #viewer { width: max-content; min-width: 100%; padding: calc(var(--barh) + 12px) 12px calc(24px + env(safe-area-inset-bottom)); }
+  .page { position: relative; margin: 0 auto 12px; background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, .45); overflow: hidden; }
+  .page:last-child { margin-bottom: 0; }
+  .page canvas { display: block; width: 100%; height: 100%; }
+  .page .num { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; color: #c3c6cc; font-size: 14px; }
+  .page.done .num { display: none; }
+  .page a.lnk { position: absolute; display: block; }
+  .page a.lnk:hover { background: rgba(124, 108, 245, .16); }
+  #msg { position: fixed; top: var(--barh); right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; color: var(--muted); font-size: 15px; line-height: 1.6; }
+  #msg[hidden] { display: none; }
+  #msg button { padding: 10px 20px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-size: 15px; cursor: pointer; }
+  .spin { width: 30px; height: 30px; border: 3px solid rgba(255, 255, 255, .15); border-top-color: var(--accent); border-radius: 50%; animation: spin .9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (max-width: 480px) { #zoomLabel { display: none; } #pageInfo { margin-left: 4px; padding-left: 10px; } }
+  @media print { body { display: none; } }
+</style>
+</head>
+<body>
+<header id="bar">
+  <div id="title"></div>
+  <div id="tools">
+    <button id="zoomOut" type="button" aria-label="축소">&minus;</button>
+    <span id="zoomLabel">100%</span>
+    <button id="zoomIn" type="button" aria-label="확대">+</button>
+    <span id="pageInfo"></span>
+  </div>
+</header>
+<div id="progress"><i></i></div>
+<main id="viewer"></main>
+<div id="msg"><div class="spin"></div><div>문서를 불러오는 중…</div></div>
+<noscript><p style="padding:80px 24px;text-align:center">문서를 보려면 자바스크립트를 켜 주세요.</p></noscript>
+
+<script src="/vendor/pdfjs/build/pdf.min.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var BAR_H = 48;
+  var ZOOMS = [1, 1.25, 1.5, 2, 2.5, 3, 4];
+  var MAX_CANVAS_PIXELS = 12e6;       // stays under the iOS Safari canvas limit
+  var LAZY_LOAD_BYTES = 20 * 1024 * 1024;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var viewer = $('viewer'), msg = $('msg'), titleEl = $('title'), tools = $('tools');
+  var pageInfo = $('pageInfo'), zoomLabel = $('zoomLabel'), zoomIn = $('zoomIn'), zoomOut = $('zoomOut');
+  var progress = $('progress'), progressBar = progress.firstElementChild;
+
+  var S = { pdf: null, pages: [], ratio: 1.414, zoomIdx: 0, pageW: 0, lastW: 0, busy: false };
+  var observer = null;
+
+  function showMessage(text, retry) {
+    msg.textContent = '';
+    var line = document.createElement('div');
+    line.textContent = text;
+    msg.appendChild(line);
+    if (retry) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '다시 시도';
+      btn.onclick = function () { location.reload(); };
+      msg.appendChild(btn);
+    }
+    msg.hidden = false;
+  }
+
+  function fail(err) {
+    if (window.console) console.error(err);
+    progress.classList.remove('on');
+    var text = '문서를 표시하지 못했습니다.\n네트워크 상태를 확인한 뒤 다시 시도해 주세요.';
+    if (err && err.name === 'PasswordException') text = '암호가 걸린 문서는 표시할 수 없습니다.';
+    showMessage(text, true);
+    msg.firstChild.style.whiteSpace = 'pre-line';
+  }
+
+  // ---- layout ------------------------------------------------------------
+
+  function baseWidth() {
+    var availW = document.documentElement.clientWidth - 24;
+    var w = Math.min(availW, 1100);
+    if (S.ratio < 1) {
+      // Landscape pages (slides): fit a whole page on screen where possible.
+      var availH = window.innerHeight - BAR_H - 28;
+      w = Math.min(availW, 1500, Math.max(availH / S.ratio, Math.min(availW, 520)));
+    }
+    return Math.max(160, Math.floor(w));
+  }
+
+  function layout() {
+    S.pageW = Math.floor(baseWidth() * ZOOMS[S.zoomIdx]);
+    for (var i = 0; i < S.pages.length; i++) {
+      var p = S.pages[i];
+      p.el.style.width = S.pageW + 'px';
+      p.el.style.height = Math.round(S.pageW * p.ratio) + 'px';
+    }
+    zoomLabel.textContent = Math.round(ZOOMS[S.zoomIdx] * 100) + '%';
+    zoomOut.disabled = S.zoomIdx === 0;
+    zoomIn.disabled = S.zoomIdx === ZOOMS.length - 1;
+  }
+
+  function anchorY() { return BAR_H + (window.innerHeight - BAR_H) * 0.3; }
+
+  function currentIndex() {
+    var y = window.pageYOffset + anchorY();
+    var lo = 0, hi = S.pages.length - 1;
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (S.pages[mid].el.offsetTop <= y) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  function updatePageInfo() {
+    if (!S.pages.length) return;
+    pageInfo.textContent = (currentIndex() + 1) + ' / ' + S.pages.length;
+  }
+
+  // Re-layout while keeping the same spot of the same page under the reader's eye.
+  function relayout() {
+    if (!S.pages.length) return;
+    var i = currentIndex(), p = S.pages[i];
+    var frac = (window.pageYOffset + anchorY() - p.el.offsetTop) / (p.el.offsetHeight || 1);
+    var hadX = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+    var xFrac = hadX ? (window.pageXOffset + window.innerWidth / 2) / document.documentElement.scrollWidth : 0.5;
+    layout();
+    var top = p.el.offsetTop + frac * p.el.offsetHeight - anchorY();
+    var left = xFrac * document.documentElement.scrollWidth - window.innerWidth / 2;
+    window.scrollTo(Math.max(0, left), Math.max(0, top));
+    updatePageInfo();
+    pump();
+  }
+
+  // ---- rendering ---------------------------------------------------------
+
+  function dpr() { return Math.min(window.devicePixelRatio || 1, 3); }
+  function renderKey() { return S.pageW + '@' + dpr(); }
+
+  function dropCanvas(canvas) {
+    canvas.width = 0; canvas.height = 0;
+    if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
+  }
+
+  function release(p) {
+    if (p.task) { try { p.task.cancel(); } catch (e) {} p.task = null; }
+    if (p.canvas) { dropCanvas(p.canvas); p.canvas = null; }
+    p.renderedKey = null;
+    p.el.classList.remove('done');
+  }
+
+  function addLinks(p, page, v1) {
+    page.getAnnotations().then(function (items) {
+      items.forEach(function (a) {
+        if (a.subtype !== 'Link' || !a.url || !/^(https?:|mailto:|tel:)/i.test(a.url)) return;
+        var r = pdfjsLib.Util.normalizeRect(v1.convertToViewportRectangle(a.rect));
+        var el = document.createElement('a');
+        el.className = 'lnk';
+        el.href = a.url;
+        el.target = '_blank';
+        el.rel = 'noopener noreferrer';
+        el.style.left = (r[0] / v1.width * 100) + '%';
+        el.style.top = (r[1] / v1.height * 100) + '%';
+        el.style.width = ((r[2] - r[0]) / v1.width * 100) + '%';
+        el.style.height = ((r[3] - r[1]) / v1.height * 100) + '%';
+        p.el.appendChild(el);
+      });
+    }).catch(function () {});
+  }
+
+  function renderPage(p, key) {
+    var ready = p.page ? Promise.resolve(p.page) : S.pdf.getPage(p.num);
+    return ready.then(function (page) {
+      p.page = page;
+      var v1 = page.getViewport({ scale: 1 });
+      var ratio = v1.height / v1.width;
+      if (Math.abs(ratio - p.ratio) > 0.001) {
+        p.ratio = ratio;
+        p.el.style.height = Math.round(S.pageW * ratio) + 'px';
+      }
+      if (!p.near) return;
+
+      var scale = S.pageW / v1.width * dpr();
+      var pixels = v1.width * scale * v1.height * scale;
+      if (pixels > MAX_CANVAS_PIXELS) scale *= Math.sqrt(MAX_CANVAS_PIXELS / pixels);
+      var vp = page.getViewport({ scale: scale });
+
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.floor(vp.width);
+      canvas.height = Math.floor(vp.height);
+      var task = page.render({ canvasContext: canvas.getContext('2d', { alpha: false }), viewport: vp });
+      p.task = task;
+
+      return task.promise.then(function () {
+        if (p.task === task) p.task = null;
+        if (!p.near) { dropCanvas(canvas); return; }
+        if (p.canvas) dropCanvas(p.canvas);
+        p.canvas = canvas;
+        p.el.insertBefore(canvas, p.el.firstChild);
+        p.renderedKey = key;
+        p.fails = 0;
+        p.el.classList.add('done');
+        if (!p.linked) { p.linked = true; addLinks(p, page, v1); }
+      }, function (err) {
+        if (p.task === task) p.task = null;
+        dropCanvas(canvas);
+        throw err;
+      });
+    });
+  }
+
+  // Render one page at a time, nearest to the middle of the screen first.
+  function pump() {
+    if (S.busy || !S.pdf) return;
+    var key = renderKey(), mid = window.innerHeight / 2, best = null, bestDist = Infinity;
+    for (var i = 0; i < S.pages.length; i++) {
+      var p = S.pages[i];
+      if (!p.near || p.renderedKey === key || p.fails >= 2) continue;
+      var r = p.el.getBoundingClientRect();
+      var dist = Math.abs((r.top + r.bottom) / 2 - mid);
+      if (dist < bestDist) { bestDist = dist; best = p; }
+    }
+    if (!best) return;
+    S.busy = true;
+    renderPage(best, key).catch(function (err) {
+      if (err && err.name === 'RenderingCancelledException') return;
+      best.fails = (best.fails || 0) + 1;
+      if (window.console) console.error(err);
+    }).then(function () {
+      S.busy = false;
+      pump();
+    });
+  }
+
+  // ---- document ----------------------------------------------------------
+
+  function build(pdf, firstPage) {
+    var v1 = firstPage.getViewport({ scale: 1 });
+    S.pdf = pdf;
+    S.ratio = v1.height / v1.width;
+
+    var frag = document.createDocumentFragment();
+    for (var n = 1; n <= pdf.numPages; n++) {
+      var el = document.createElement('div');
+      el.className = 'page';
+      el.setAttribute('data-i', n - 1);
+      var label = document.createElement('div');
+      label.className = 'num';
+      label.textContent = n;
+      el.appendChild(label);
+      frag.appendChild(el);
+      S.pages.push({ num: n, el: el, ratio: S.ratio, page: n === 1 ? firstPage : null, near: false, fails: 0 });
+    }
+    layout();
+    viewer.appendChild(frag);
+    S.lastW = document.documentElement.clientWidth;
+
+    msg.hidden = true;
+    progress.classList.remove('on');
+    tools.classList.add('on');
+    updatePageInfo();
+
+    if ('IntersectionObserver' in window) {
+      observer = new IntersectionObserver(function (entries) {
+        entries.forEach(function (entry) {
+          var p = S.pages[+entry.target.getAttribute('data-i')];
+          p.near = entry.isIntersecting;
+          if (!p.near) release(p);
+        });
+        pump();
+      }, { rootMargin: '120% 0px 120% 0px' });
+      S.pages.forEach(function (p) { observer.observe(p.el); });
+    } else {
+      S.pages.forEach(function (p) { p.near = true; });
+      pump();
+    }
+  }
+
+  function open(meta) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/build/pdf.worker.min.js';
+    var lazy = meta.size > LAZY_LOAD_BYTES;
+    var task = pdfjsLib.getDocument({
+      url: '/' + meta.key,
+      cMapUrl: '/vendor/pdfjs/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
+      isEvalSupported: false,
+      rangeChunkSize: 262144,
+      disableAutoFetch: lazy,
+      disableStream: lazy
+    });
+    progress.classList.add('on');
+    task.onProgress = function (p) {
+      var total = p.total || meta.size;
+      if (total) progressBar.style.width = Math.min(100, p.loaded / total * 100) + '%';
+    };
+    return task.promise.then(function (pdf) {
+      return pdf.getPage(1).then(function (first) { build(pdf, first); });
+    });
+  }
+
+  function start() {
+    if (!window.pdfjsLib) throw new Error('viewer library failed to load');
+    // The timestamp keeps a freshly replaced document from being hidden by caches.
+    return fetch('/meta.json?t=' + Date.now(), { cache: 'no-store' }).then(function (res) {
+      if (res.status === 403 || res.status === 404) return null;
+      if (!res.ok) throw new Error('meta ' + res.status);
+      return res.json();
+    }).then(function (meta) {
+      if (meta && meta.slug) {
+        // Show the owner's chosen text in the address bar.
+        var want = '/' + meta.slug + '/';
+        var have = location.pathname;
+        try { have = decodeURIComponent(have); } catch (e) {}
+        if (have !== want) {
+          try { history.replaceState(null, '', encodeURI(want) + location.search + location.hash); } catch (e) {}
+        }
+      }
+      if (meta && meta.title) {
+        document.title = meta.title;
+        titleEl.textContent = meta.title;
+      }
+      if (!meta || !meta.key) {
+        showMessage('아직 게시된 문서가 없습니다.');
+        return;
+      }
+      return open(meta);
+    });
+  }
+
+  // ---- events ------------------------------------------------------------
+
+  zoomIn.onclick = function () { if (S.zoomIdx < ZOOMS.length - 1) { S.zoomIdx++; relayout(); } };
+  zoomOut.onclick = function () { if (S.zoomIdx > 0) { S.zoomIdx--; relayout(); } };
+
+  var ticking = false;
+  window.addEventListener('scroll', function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () { ticking = false; updatePageInfo(); });
+  }, { passive: true });
+
+  var resizeTimer = null;
+  window.addEventListener('resize', function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      // Ignore height-only changes (mobile address bar sliding in and out).
+      var w = document.documentElement.clientWidth;
+      if (w === S.lastW) { pump(); return; }
+      S.lastW = w;
+      relayout();
+    }, 150);
+  });
+
+  try {
+    start().catch(fail);
+  } catch (err) {
+    fail(err);
+  }
+})();
+</script>
+</body>
+</html>
